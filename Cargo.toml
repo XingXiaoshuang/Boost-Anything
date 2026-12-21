@@ -1,13 +1,14 @@
 [package]
 name = "Boost-Anything"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 description = "Boost-Anything 内存加速球"
 
 [dependencies]
 async-channel = "2"
 windows-registry = "0.5"
-gpui = { version = "=0.2.2", default-features = false, features = ["windows-manifest"] }
+# v1.0.1：由应用清单统一声明系统兼容性、DPI 和公共控件，以支持分层子窗口。
+gpui = { version = "=0.2.2", default-features = false }
 raw-window-handle = "0.6"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security",
@@ -15,7 +16,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading",
     "Win32_System_LibraryLoader", "Win32_System_WindowsProgramming", "Win32_System_Memory",
     "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_HiDpi",
-    "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
 ] }
 
 [build-dependencies]

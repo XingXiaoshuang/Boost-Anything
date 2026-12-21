@@ -25,15 +25,15 @@ Boost-Anything 用 Rust 和 GPUI 构建，适用于 **Windows 10 / 11 x64**。�
   </tr>
   <tr>
     <td align="center" valign="middle"><br><img src="docs/images/desktop.png" width="76" height="76" alt="桌面圆球显示内存占用 43%"><br><br></td>
-    <td align="center" valign="middle"><br><img src="docs/images/dock.png" width="102" height="36" alt="状态栏浮窗显示内存占用 43%"><br><br></td>
+    <td align="center" valign="middle"><br><img src="docs/images/dock.png" width="36" height="36" alt="任务栏内的圆形内存百分比表盘"><br><br></td>
   </tr>
   <tr>
-    <td>按住左键拖到顺手的位置，下次启动时回到这里。</td>
-    <td>紧贴任务栏通知区的工作区边缘，给窗口和时钟留出位置。</td>
+    <td>拖到工作区任意一边，鼠标离开后自动收成窄条。移回窄条即可展开，拖离边缘可保持展开。</td>
+    <td>圆球嵌入主屏任务栏，居中显示内存百分比。在 Windows 10 经典任务栏上与 Argus 并用时，圆球位于 Argus 右侧、通知区箭头左侧。</td>
   </tr>
 </table>
 
-**右键**浮窗或托盘图标，切换显示模式、设置开机自启或退出。**双击**任意一种浮窗或托盘图标即可清理内存。清理期间再次双击，程序会忽略重复请求。
+**右键**加速球或托盘图标，切换显示模式、设置开机自启或退出。**双击**加速球或托盘图标即可清理内存。清理期间再次双击，程序会忽略重复请求。
 
 圆环每秒更新一次，数字是当前物理内存占用率。
 
@@ -87,6 +87,7 @@ cd Boost-Anything
 | 内存采样、清理步骤和结果计算 | [src/boost.rs](src/boost.rs) |
 | 浮窗绘制、圆环动画和状态反馈 | [src/view.rs](src/view.rs) |
 | Windows 托盘、拖动、双击和开机自启 | [src/shell.rs](src/shell.rs) |
+| 任务栏留位、圆球绘制与空间恢复 | [src/taskbar.rs](src/taskbar.rs) |
 | 安装与卸载 | [Boost-Anything.iss](Boost-Anything.iss) |
 
 ---

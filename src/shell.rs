@@ -1,4 +1,5 @@
-//! Windows 桌面、通知区域及当前用户的登录启动设置。所有窗口操作都在 GPUI 主线程执行。
+//! Windows 桌面球、通知区菜单和当前用户登录启动设置。任务栏子窗口由 taskbar 线程管理。
+use crate::{taskbar, tray};
 use async_channel::Sender;
 use std::{
     cell::{Cell, OnceCell},
@@ -11,9 +12,9 @@ use windows_sys::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
-        System::LibraryLoader::GetModuleHandleW,
         UI::{
-            HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*,
+            Controls::WM_MOUSELEAVE, HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::*, Shell::*,
+            WindowsAndMessaging::*,
         },
     },
     core::w,
@@ -22,19 +23,26 @@ use windows_sys::{
 const SETTINGS: &str = r"Software\Boost-Anything";
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const NAME: &str = "Boost-Anything";
-const TRAY: u32 = WM_APP + 71;
+// v1.0.1：通知区回调由 tray 模块统一定义；贴边计时器独立于 GPUI 的窗口消息循环。
+const FOLD_TIMER: usize = 0xba01;
+const FOLD_DELAY_MS: u32 = 600;
+const SNAP_DISTANCE: i32 = 8;
 const BOOST: usize = 1;
 const DESKTOP: usize = 2;
 const DOCK: usize = 3;
 const STARTUP: usize = 4;
 const EXIT: usize = 5;
 pub const DIAMETER: i32 = 76;
-pub const PILL: (i32, i32) = (102, 36);
+// v1.0.0: pub const PILL: (i32, i32) = (102, 36);
+// v1.0.1：状态栏使用独立的任务栏子窗口；下列尺寸只用于桌面球缩起后的把手。
+const TAB_WIDTH: i32 = 12;
+const TAB_LENGTH: i32 = 40;
 
 pub enum Event {
     Boost,
     Mode(bool),
     Reposition,
+    TaskbarVisible(bool),
     Quit,
 }
 #[derive(Clone, Copy)]
@@ -48,6 +56,8 @@ thread_local! {
     static EVENTS: OnceCell<Sender<Event>> = const { OnceCell::new() };
     static DOCKED: Cell<bool> = const { Cell::new(false) };
     static DRAG: Cell<Option<Drag>> = const { Cell::new(None) };
+    // 仅保存展开的矩形。收起状态不写入注册表，防止反复收缩时坐标漂移。
+    static EXPANDED: Cell<Option<RECT>> = const { Cell::new(None) };
     static LAST_CLICK: Cell<Option<(Instant,POINT)>> = const { Cell::new(None) };
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
 }
@@ -167,29 +177,7 @@ fn menu(hwnd: HWND) {
     command(selected as usize);
 }
 
-/// 通知区图标在 Explorer 重启后重新注册。共享图标由系统管理。
-pub fn tray(hwnd: HWND, action: u32, label: &str) {
-    let mut data = NOTIFYICONDATAW {
-        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-        hWnd: hwnd,
-        uID: 1,
-        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
-        uCallbackMessage: TRAY,
-        ..Default::default()
-    };
-    let tip = format!("Boost-Anything · {label}\n双击加速，右键设置");
-    for (target, c) in data.szTip.iter_mut().take(127).zip(tip.encode_utf16()) {
-        *target = c;
-    }
-    // SAFETY: LoadIconW 接受资源整数 ID，结构在 Shell 调用结束前有效。
-    unsafe {
-        data.hIcon = LoadIconW(GetModuleHandleW(null()), std::ptr::without_provenance(1));
-        if Shell_NotifyIconW(action, &data) == 0 && action == NIM_MODIFY {
-            Shell_NotifyIconW(NIM_ADD, &data);
-        }
-    }
-}
-
+// v1.0.1：原 tray(hwnd, action, label) 由 tray::update 和 tray::remove 接管。
 fn work_area(point: POINT) -> MONITORINFO {
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
@@ -221,47 +209,166 @@ fn clamp(p: POINT, rect: RECT, width: i32, height: i32) -> POINT {
     }
 }
 
-/// 状态栏模式紧贴主屏任务栏通知端的工作区边缘，保留系统图标和时钟的点击区域。
-pub fn layout(hwnd: HWND, dock: bool) {
-    DOCKED.set(dock);
-    LAST_CLICK.set(None);
-    let saved = if dock { None } else { saved_position() };
-    let monitor = work_area(saved.unwrap_or_default());
-    let area = monitor.rcWork;
-    // SAFETY: 仅操作自己的 HWND，SetWindowRgn 成功后区域所有权移交给系统。
+/// 所有边缘判定均在当前显示器的工作区内进行，避免收起到任务栏后面。
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Edge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+fn scale(hwnd: HWND, value: i32) -> i32 {
+    // SAFETY: 窗口属于本线程，GetDpiForWindow 在窗口失效时返回 0。
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as i32;
+    (value * dpi + 48) / 96
+}
+
+/// 拐角优先选择距离最近的边；距离相等时优先左右边。
+fn nearest_edge(r: RECT, area: RECT, threshold: i32) -> Option<Edge> {
+    [
+        (r.left - area.left, Edge::Left),
+        (area.right - r.right, Edge::Right),
+        (r.top - area.top, Edge::Top),
+        (area.bottom - r.bottom, Edge::Bottom),
+    ]
+    .into_iter()
+    .filter(|(distance, _)| (0..=threshold).contains(distance))
+    .min_by_key(|(distance, _)| *distance)
+    .map(|(_, edge)| edge)
+}
+
+fn bounds(x: i32, y: i32, w: i32, h: i32) -> RECT {
+    RECT {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    }
+}
+
+fn tab_rect(r: RECT, area: RECT, edge: Edge, thickness: i32, length: i32) -> RECT {
+    let x = r.left + (r.right - r.left - length) / 2;
+    let y = r.top + (r.bottom - r.top - length) / 2;
+    match edge {
+        Edge::Left => bounds(area.left, y, thickness, length),
+        Edge::Right => bounds(area.right - thickness, y, thickness, length),
+        Edge::Top => bounds(x, area.top, length, thickness),
+        Edge::Bottom => bounds(x, area.bottom - thickness, length, thickness),
+    }
+}
+
+fn area_at(r: RECT) -> RECT {
+    work_area(POINT {
+        x: r.left + (r.right - r.left) / 2,
+        y: r.top + (r.bottom - r.top) / 2,
+    })
+    .rcWork
+}
+
+/// 窗口与命中区域一起缩小。把手只占用自身区域，旁边的应用仍可接收鼠标操作。
+fn place(hwnd: HWND, r: RECT) {
+    let (width, height) = (r.right - r.left, r.bottom - r.top);
+    let radius = width.min(height);
+    // SAFETY: 仅操作本窗口。SetWindowRgn 成功后区域所有权移交给系统。
     unsafe {
-        let dpi = GetDpiForWindow(hwnd).max(96) as i32;
-        let scale = |n: i32| (n * dpi + 48) / 96;
-        let (width, height) = if dock { PILL } else { (DIAMETER, DIAMETER) };
-        let (width, height) = (scale(width), scale(height));
-        let gap = scale(if dock { 6 } else { 26 });
-        let mut p = saved.unwrap_or(POINT {
-            x: area.right - width - gap,
-            y: area.bottom - height - if dock { gap } else { scale(114) },
-        });
-        if dock && area.top > monitor.rcMonitor.top {
-            p.y = area.top + gap;
-        }
-        if dock && area.left > monitor.rcMonitor.left {
-            p.x = area.left + gap;
-        }
-        let p = clamp(p, area, width, height);
         SetWindowPos(
             hwnd,
             HWND_TOPMOST,
-            p.x,
-            p.y,
+            r.left,
+            r.top,
             width,
             height,
             SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
         );
-        let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, height, height);
+        let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius, radius);
         if !region.is_null() && SetWindowRgn(hwnd, region, 1) == 0 {
             DeleteObject(region);
         }
     }
 }
 
+fn cancel_fold(hwnd: HWND) {
+    // SAFETY: 此计时器仅由本窗口使用，未启用时没有副作用。
+    unsafe {
+        KillTimer(hwnd, FOLD_TIMER);
+    }
+}
+
+fn schedule_fold(hwnd: HWND) {
+    if DOCKED.get() || DRAG.get().is_some() || EXPANDED.get().is_some() {
+        return;
+    }
+    let r = window_rect(hwnd);
+    if nearest_edge(r, area_at(r), scale(hwnd, SNAP_DISTANCE)).is_some() {
+        // SAFETY: 使用 WM_TIMER 消息，计时器与 HWND 同生命周期，无跨线程回调。
+        unsafe {
+            SetTimer(hwnd, FOLD_TIMER, FOLD_DELAY_MS, None);
+        }
+    }
+}
+
+fn fold(hwnd: HWND) {
+    cancel_fold(hwnd);
+    if DOCKED.get() || DRAG.get().is_some() || EXPANDED.get().is_some() {
+        return;
+    }
+    let r = window_rect(hwnd);
+    let area = area_at(r);
+    let Some(edge) = nearest_edge(r, area, scale(hwnd, SNAP_DISTANCE)) else {
+        return;
+    };
+    // 释放鼠标后，指针可能仍在圆球内。等移出后再收起，避免双击中途改变命中位置。
+    // SAFETY: 按实际圆形命中区判断，鼠标停在矩形四角时也能正常收起。
+    if unsafe { WindowFromPoint(cursor()) } == hwnd {
+        schedule_fold(hwnd);
+        return;
+    }
+    EXPANDED.set(Some(r));
+    LAST_CLICK.set(None);
+    place(
+        hwnd,
+        tab_rect(
+            r,
+            area,
+            edge,
+            scale(hwnd, TAB_WIDTH),
+            scale(hwnd, TAB_LENGTH),
+        ),
+    );
+}
+
+fn expand(hwnd: HWND) {
+    if let Some(r) = EXPANDED.take() {
+        place(hwnd, r);
+        schedule_fold(hwnd);
+    }
+}
+
+pub fn layout(hwnd: HWND, dock: bool) {
+    cancel_fold(hwnd);
+    DOCKED.set(dock);
+    LAST_CLICK.set(None);
+    EXPANDED.set(None);
+    if dock {
+        // v1.0.1：隐藏桌面窗口，保留其消息循环接收 Explorer 的双击和右键回调。
+        // SAFETY: 主线程操作自己的 GPUI 窗口，隐藏时不会销毁 HWND。
+        unsafe {
+            ShowWindow(hwnd, SW_HIDE);
+        }
+        return;
+    }
+    let saved = saved_position();
+    let area = work_area(saved.unwrap_or_default()).rcWork;
+    let side = scale(hwnd, DIAMETER);
+    let p = saved.unwrap_or(POINT {
+        x: area.right - side - scale(hwnd, 26),
+        y: area.bottom - side - scale(hwnd, 114),
+    });
+    let p = clamp(p, area, side, side);
+    place(hwnd, bounds(p.x, p.y, side, side));
+    schedule_fold(hwnd);
+}
 fn window_rect(hwnd: HWND) -> RECT {
     let mut rect = RECT::default();
     // SAFETY: hwnd 是当前回调所属窗口。
@@ -351,6 +458,8 @@ unsafe extern "system" fn subclass(
             WM_NCCALCSIZE => return 0,
             WM_NCHITTEST => return HTCLIENT as isize,
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                expand(hwnd);
+                cancel_fold(hwnd);
                 let r = window_rect(hwnd);
                 DRAG.set(Some(Drag {
                     start: cursor(),
@@ -369,16 +478,29 @@ unsafe extern "system" fn subclass(
                 }
                 return 0;
             }
-            WM_CAPTURECHANGED => DRAG.set(None),
+            WM_MOUSEMOVE => expand(hwnd),
+            WM_MOUSELEAVE => schedule_fold(hwnd),
+            WM_TIMER if wp == FOLD_TIMER => {
+                fold(hwnd);
+                return 0;
+            }
+            WM_CAPTURECHANGED => {
+                if DRAG.take().is_some() {
+                    schedule_fold(hwnd);
+                }
+            }
             WM_LBUTTONUP => {
                 finish_click(hwnd);
+                schedule_fold(hwnd);
                 return 0;
             }
             WM_RBUTTONUP => {
+                cancel_fold(hwnd);
                 menu(hwnd);
+                schedule_fold(hwnd);
                 return 0;
             }
-            TRAY => {
+            tray::CALLBACK => {
                 match lp as u32 {
                     WM_LBUTTONDBLCLK => emit(Event::Boost),
                     WM_RBUTTONUP => menu(hwnd),
@@ -386,21 +508,27 @@ unsafe extern "system" fn subclass(
                 }
                 return 0;
             }
+            taskbar::VISIBILITY => {
+                emit(Event::TaskbarVisible(wp != 0));
+                return 0;
+            }
             WM_COMMAND if lp == 0 => {
                 command(wp & 0xffff);
                 return 0;
             }
-            WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => emit(Event::Reposition),
+            WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE if DRAG.get().is_none() => {
+                emit(Event::Reposition)
+            }
             WM_CLOSE => {
                 emit(Event::Quit);
                 return 0;
             }
             WM_NCDESTROY => {
-                tray(hwnd, NIM_DELETE, "");
+                cancel_fold(hwnd);
+                tray::remove(hwnd);
                 RemoveWindowSubclass(hwnd, Some(subclass), 1);
             }
             _ if msg != 0 && msg == TASKBAR_CREATED.get() => {
-                tray(hwnd, NIM_ADD, "内存");
                 emit(Event::Reposition);
             }
             _ => (),
@@ -422,13 +550,36 @@ pub fn attach(hwnd: HWND, tx: Sender<Event>) -> bool {
         SetWindowLongW(hwnd, GWL_STYLE, (WS_POPUP | WS_CLIPCHILDREN) as i32);
         SetWindowTextW(hwnd, w!("Boost-Anything"));
     }
-    tray(hwnd, NIM_ADD, "内存");
+    emit(Event::Reposition);
     true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tab_stays_on_the_work_area_edge_and_centers_on_the_ball() {
+        // 模拟负坐标副屏，底部工作区边界上方为加速球可用区域。
+        let area = bounds(-1600, 20, 1600, 840);
+        for (x, y, edge, tab) in [
+            (-1592, 200, Edge::Left, (-1600, 218, 12, 40)),
+            (-76, 200, Edge::Right, (-12, 218, 12, 40)),
+            (-800, 21, Edge::Top, (-782, 20, 40, 12)),
+            (-800, 784, Edge::Bottom, (-782, 848, 40, 12)),
+        ] {
+            let r = bounds(x, y, 76, 76);
+            assert_eq!(nearest_edge(r, area, 8), Some(edge));
+            let t = tab_rect(r, area, edge, 12, 40);
+            assert_eq!((t.left, t.top, t.right - t.left, t.bottom - t.top), tab);
+        }
+        assert_eq!(nearest_edge(bounds(-1591, 200, 76, 76), area, 8), None);
+        assert_eq!(
+            nearest_edge(bounds(-1596, 21, 76, 76), area, 8),
+            Some(Edge::Top)
+        );
+    }
+
     #[test]
     fn recover_offscreen_position_on_left_monitor() {
         let area = RECT {

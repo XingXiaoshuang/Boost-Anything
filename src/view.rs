@@ -2,6 +2,8 @@
 use crate::{
     boost,
     shell::{self, Event},
+    taskbar::{Reading, Taskbar},
+    tray,
 };
 use gpui::{
     Context, FontWeight, PathBuilder, Timer, Window, canvas, div, linear_color_stop,
@@ -12,14 +14,14 @@ use std::{
     f32::consts::TAU,
     time::{Duration, Instant},
 };
-use windows_sys::Win32::{
-    Foundation::HWND,
-    UI::Shell::{NIM_DELETE, NIM_MODIFY},
-};
+use windows_sys::Win32::Foundation::HWND;
 
 pub struct Ball {
     hwnd: HWND,
     dock: bool,
+    tray_ready: bool,
+    taskbar: Option<Taskbar>,
+    embedded: bool,
     load: Option<u32>,
     busy: bool,
     result: Option<(String, String, Instant)>,
@@ -39,21 +41,34 @@ impl Ball {
         }
         // 窗口建好后再应用物理像素位置，防止创建期间同步收到尺寸变化。
         cx.spawn(async move |this, cx| {
-            shell::layout(hwnd, dock);
             while let Ok(event) = rx.recv().await {
                 if matches!(event, Event::Quit) {
-                    shell::tray(hwnd, NIM_DELETE, "");
+                    let _ = this.update(cx, |ball, _| ball.taskbar.take());
+                    tray::remove(hwnd);
                     let _ = cx.update(|app| app.quit());
                     break;
                 }
                 // SetWindowPos 同步发送 WM_SIZE。先释放实体和 App 借用，确保 GPUI 能更新视口。
                 let Ok(mode) = this.update(cx, |ball, cx| match event {
-                    Event::Mode(dock) => {
-                        ball.dock = dock;
-                        cx.notify();
-                        Some(dock)
+                    Event::Mode(_) | Event::Reposition => {
+                        if let Event::Mode(dock) = event {
+                            ball.dock = dock;
+                        }
+                        if ball.dock && ball.taskbar.is_none() {
+                            ball.taskbar = Taskbar::start(hwnd);
+                            ball.embedded = ball.taskbar.is_some();
+                        } else if !ball.dock {
+                            ball.taskbar = None;
+                            ball.embedded = false;
+                        }
+                        ball.refresh(cx);
+                        Some(ball.embedded)
                     }
-                    Event::Reposition => Some(ball.dock),
+                    Event::TaskbarVisible(visible) => {
+                        ball.taskbar.as_ref()?;
+                        ball.embedded = visible;
+                        Some(visible)
+                    }
                     Event::Boost => {
                         ball.start(cx);
                         None
@@ -81,7 +96,7 @@ impl Ball {
                         if expired {
                             ball.result = None;
                         }
-                        if expired || load != ball.load {
+                        if expired || load != ball.load || !ball.tray_ready {
                             ball.load = load;
                             ball.refresh(cx);
                         }
@@ -93,16 +108,17 @@ impl Ball {
             }
         })
         .detach();
-        let ball = Self {
+        Self {
             hwnd,
             dock,
+            tray_ready: false,
+            taskbar: None,
+            embedded: false,
             load: boost::memory().map(|m| m.dwMemoryLoad),
             busy: false,
             result: None,
             phase: 0.,
-        };
-        ball.refresh(cx);
-        ball
+        }
     }
     fn labels(&self) -> (String, String) {
         if self.busy {
@@ -117,9 +133,16 @@ impl Ball {
             "内存".into(),
         )
     }
-    fn refresh(&self, cx: &mut Context<Self>) {
+    fn refresh(&mut self, cx: &mut Context<Self>) {
         let (value, label) = self.labels();
-        shell::tray(self.hwnd, NIM_MODIFY, &format!("{label} {value}"));
+        let ready = tray::update(self.hwnd, &format!("{label} {value}"));
+        if let Some(panel) = &self.taskbar {
+            panel.update(Reading {
+                text: value,
+                load: self.load.unwrap_or_default(),
+            });
+        }
+        self.tray_ready = ready;
         cx.notify();
     }
     fn start(&mut self, cx: &mut Context<Self>) {
@@ -161,7 +184,7 @@ fn gauge(diameter: f32, progress: f32, phase: f32, color: u32) -> impl IntoEleme
         |_, _, _| {},
         move |bounds, _, window, _| {
             let center = bounds.center();
-            let width = if diameter > 40. { 4. } else { 2.5 };
+            let width = 4.;
             let radius = diameter * 0.5 - width * 0.5;
             for (fraction, tint) in [(1., 0x324962), (progress, color)] {
                 if fraction <= 0. {
@@ -192,29 +215,40 @@ fn gauge(diameter: f32, progress: f32, phase: f32, color: u32) -> impl IntoEleme
 
 impl Render for Ball {
     fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        if self.busy {
+        let color = tray::load_color(self.load.unwrap_or_default());
+        let size = window.viewport_size();
+        // v1.0.1：小尺寸窗口仅用于贴边把手。根据实际客户区方向绘制，避免缩放后文字被裁切。
+        if size.width.min(size.height) < px(20.) {
+            let vertical = size.width < size.height;
+            return div()
+                .size_full()
+                .flex()
+                .justify_center()
+                .items_center()
+                .bg(rgb(0x132d47))
+                .child(
+                    div()
+                        .rounded_full()
+                        .bg(rgb(color))
+                        .w(px(if vertical { 4. } else { 24. }))
+                        .h(px(if vertical { 24. } else { 4. })),
+                );
+        }
+        if self.busy && !self.embedded {
             self.phase = (self.phase + 0.016) % 1.;
             window.request_animation_frame();
         }
         let (value, label) = self.labels();
         let load = self.load.unwrap_or(0);
-        let color = match load {
-            90.. => 0xff837b,
-            75.. => 0xffc85c,
-            _ => 0x49ebcf,
-        };
         let progress = if self.busy { 0.29 } else { load as f32 / 100. };
         let phase = if self.busy { self.phase } else { 0. };
-        let compact = self.dock;
-        let result = self.result.is_some() || self.busy;
-        let font_size = if compact {
-            if result { 13. } else { 17. }
-        } else if result {
+        // v1.0.0: let compact = self.dock; 状态栏已改用原生图标，桌面只绘制完整圆球。
+        let font_size = if self.result.is_some() || self.busy {
             13.
         } else {
             21.
         };
-        let mut surface = div()
+        let surface = div()
             .size_full()
             .flex()
             .items_center()
@@ -227,19 +261,13 @@ impl Render for Ball {
                 linear_color_stop(rgb(0x213e5a), 0.),
                 linear_color_stop(rgb(0x0b162a), 1.),
             ));
-        if compact {
-            surface = surface
-                .gap(px(8.))
-                .child(gauge(22., progress, phase, color));
-        } else {
-            surface = surface.child(
-                div()
-                    .absolute()
-                    .top(px(4.))
-                    .left(px(4.))
-                    .child(gauge(68., progress, phase, color)),
-            );
-        }
+        let surface = surface.child(
+            div()
+                .absolute()
+                .top(px(4.))
+                .left(px(4.))
+                .child(gauge(68., progress, phase, color)),
+        );
         surface.child(
             div()
                 .flex()
@@ -254,7 +282,7 @@ impl Render for Ball {
                         .text_color(rgb(0xf4faff))
                         .child(value),
                 )
-                .when(!label.is_empty() && (!compact || result), |view| {
+                .when(!label.is_empty(), |view| {
                     view.child(
                         div()
                             .text_size(px(10.))

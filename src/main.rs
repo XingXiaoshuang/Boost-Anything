@@ -2,6 +2,8 @@
 
 mod boost;
 mod shell;
+mod taskbar;
+mod tray;
 mod view;
 
 use gpui::{AppContext, Application, Bounds, WindowBounds, WindowKind, WindowOptions, px, size};
